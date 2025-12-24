@@ -1,0 +1,318 @@
+4 数据库与系统设计与实现报告
+
+此文为实验报告文本版（可直接复制粘贴到实验报告中）。按要求包含：
+4.1 系统业务拆解与功能需求
+4.2 数据库概念模型设计 (CDM)
+4.3 逻辑模型转换与物理设计 (LDM & PDM)
+4.4 数据库可执行对象设计（视图 / 索引 / 触发器 / 存储过程）
+4.5 前后台交互与系统实现
+4.6 系统运行结果展示与验证
+
+---
+
+4.1 系统业务拆解与功能需求
+
+系统概述
+- 项目名称：特色时令商店（MarketProject）
+- 系统目标：提供简单可演示的电子商务流程（商品展示→购物车→下单→后台管理与统计），并支持用户收藏、投诉、推荐与管理员可视化统计。
+
+业务子系统（职责划分）
+1. 用户管理
+   - 功能：用户注册/登录、角色管理（user/seller/admin）、会话管理、资料维护。
+   - 非功能：密码哈希、会话超时、基本输入校验。
+2. 商品管理
+   - 功能：商品增删改查、分类管理、图片链接管理、上下架控制、价格和描述字段。
+   - 扩展：库存字段（可选）、商品属性（规格）扩展点。
+3. 购物车与订单
+   - 功能：基于 `$_SESSION` 的购物车（实验实现），订单创建（保存 `orders` 与 `order_items`），订单状态流转（pending/paid/shipped/completed/cancelled）。
+   - 注意：支付为模拟流程，真实项目需接入支付网关。
+4. 推荐与统计
+   - 功能：详情页按 `category` 推荐同类商品；收藏与浏览记录用于简单统计；管理员统计面板（Chart.js）展示分类占比与订单状态分布。
+5. 投诉与纠纷
+   - 功能：用户提交投诉记录（可包含 order_id/product_id），管理员处理并更新状态，记录审计日志。
+6. 后台管理
+   - 功能：商品/订单/用户管理、投诉处理、统计视图、导出数据（可选）。
+
+主要用例（简述）
+- 浏览商品：按分类/关键词检索，查看详情，展示 `image_url`。
+- 推荐：详情页展示同类最新/热销商品（最多 4 条），优先使用 `image_url` 显示图片。
+- 加入购物车：支持修改数量、计算小计/总价。
+- 下单：生成 `orders` 与 `order_items`，可选更新库存。
+- 收藏：记录用户收藏行为，支持快速查询个人收藏。
+- 投诉：提交/查看/处理投诉。
+- 报表：管理员查看分类商品计数、订单状态分布等图表。
+
+---
+
+4.2 数据库概念模型设计 (CDM)
+
+核心实体与主要属性（概念级）
+- User：user_id, username, password_hash, role, email, created_at
+- Category：category_id, name, parent_id
+- Product：product_id, name, description, price, image_url, category_id, status, created_at
+- Order：order_id, user_id, total_amount, status, created_at
+- OrderItem：order_item_id, order_id, product_id, quantity, unit_price
+- Favorite：fav_id, user_id, product_id, created_at
+- Complaint：complaint_id, user_id, order_id?, product_id?, content, status, created_at
+- ProductView：view_id, user_id?, product_id, viewed_at
+- ViolationLog：id, entity, message, level, created_at
+
+关系（ER 要点）
+- User 1 - N Order
+- Order 1 - N OrderItem, OrderItem 多对一 Product
+- Category 1 - N Product
+- User N - N Product (通过 Favorite)
+- Product 1 - N ProductView
+
+简要 ER（ASCII）
+
+  [User]1---N[Order]1---N[OrderItem]N---1[Product]N---1[Category]
+           \                          
+            \                         
+             \-N[Favorite]-N[Product]
+
+注：ProductView 与 ViolationLog 为审计/历史数据表，可按时间分区归档。
+
+---
+
+4.3 逻辑模型转换与物理设计 (LDM & PDM)
+
+说明：以下 DDL 示例针对 MySQL/InnoDB，字段与索引根据实验需求调整。
+
+users 表示例：
+```
+CREATE TABLE users (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  username VARCHAR(80) NOT NULL UNIQUE,
+  password_hash VARCHAR(255) NOT NULL,
+  role ENUM('user','seller','admin') DEFAULT 'user',
+  email VARCHAR(120),
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+```
+
+categories 表：
+```
+CREATE TABLE categories (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  name VARCHAR(100) NOT NULL,
+  parent_id INT NULL,
+  INDEX(idx_parent) (parent_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+```
+
+products 表：
+```
+CREATE TABLE products (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  name VARCHAR(150) NOT NULL,
+  description TEXT,
+  price DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  image_url VARCHAR(255),
+  category_id INT,
+  status ENUM('active','inactive') DEFAULT 'active',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  INDEX(idx_category) (category_id),
+  INDEX(idx_name) (name(50))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+```
+
+orders / order_items：
+```
+CREATE TABLE orders (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT NOT NULL,
+  total_amount DECIMAL(12,2) NOT NULL,
+  status ENUM('pending','paid','shipped','completed','cancelled') DEFAULT 'pending',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  INDEX(idx_user) (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE order_items (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  order_id INT NOT NULL,
+  product_id INT NOT NULL,
+  quantity INT NOT NULL DEFAULT 1,
+  unit_price DECIMAL(10,2) NOT NULL,
+  INDEX(idx_order) (order_id),
+  INDEX(idx_product) (product_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+```
+
+其他建议表结构
+- favorites(user_id, product_id, created_at)
+- complaints(id, user_id, order_id, product_id, content, status, created_at)
+- product_views(id, user_id, product_id, viewed_at)
+- violation_logs(id, entity, message, level, created_at)
+
+索引与分区策略（建议）
+- 针对高频查询字段增加索引：`products.category_id`, `products.name(50)`, `orders.user_id`, `order_items.order_id`。
+- 浏览记录 `product_views` 建议按 `viewed_at` 分区（按月或季度）。
+
+---
+
+4.4 数据库可执行对象设计（视图 / 索引 / 触发器 / 存储过程）
+
+视图示例
+- 分类商品计数视图：
+```
+CREATE VIEW v_category_counts AS
+SELECT c.id AS category_id, c.name AS category_name, COUNT(p.id) AS product_count
+FROM categories c
+LEFT JOIN products p ON p.category_id = c.id AND p.status='active'
+GROUP BY c.id, c.name;
+```
+
+触发器示例
+- 订单插入后写审计日志（示例，仅演示）：
+```
+CREATE TRIGGER tg_order_after_insert
+AFTER INSERT ON orders
+FOR EACH ROW
+BEGIN
+  INSERT INTO violation_logs (entity, message, level, created_at)
+  VALUES ('order', CONCAT('New order created: ', NEW.id), 'info', NOW());
+END;
+```
+
+存储过程示例
+- 按分类统计销售额（示例）：
+```
+DELIMITER $$
+CREATE PROCEDURE sp_sales_by_category()
+BEGIN
+  SELECT c.id, c.name, SUM(oi.quantity * oi.unit_price) AS sales
+  FROM categories c
+  JOIN products p ON p.category_id = c.id
+  JOIN order_items oi ON oi.product_id = p.id
+  JOIN orders o ON o.id = oi.order_id AND o.status <> 'cancelled'
+  GROUP BY c.id, c.name
+  ORDER BY sales DESC;
+END$$
+DELIMITER ;
+```
+
+索引建议
+- 建立组合索引以加速聚合查询（如 `order_items (order_id, product_id)`）。
+- 为常用过滤字段建立覆盖索引以减少回表。
+
+注意事项
+- 触发器会影响事务性能，复杂逻辑建议放在应用层或异步任务中执行。
+- 存储过程便于复杂查询复用，但会增大数据库负担，注意权限与维护成本。
+
+---
+
+4.5 前后台交互与系统实现
+
+技术栈
+- 后端：PHP（mysqli / 可迁移为 PDO），MySQL（InnoDB）
+- 前端：Bootstrap 5、少量原生 JS（或 jQuery）、Chart.js 用于统计图表
+- 部署：WAMP 或本地 LAMP 栈；演示可用 PHP 内置服务器。
+
+主要页面与 API（端点）
+- `index.php`：商品列表（支持 `?category=...`、`?q=keyword`）
+- `product.php?id=...`：商品详情（输出 product、相关推荐）
+- `cart.php`：购物车展示/调整（session 为主）
+- `checkout.php`：下单逻辑（创建 orders 与 order_items）
+- `admin.php`：管理面板（统计视图）
+- `api/favorite.php`：收藏/取消收藏（返回 JSON）
+
+数据交互示例（加入购物车）
+1. 客户端发送 POST 到 `cart.php?action=add`（参数：product_id, qty）或通过 AJAX。
+2. 后端在 `$_SESSION['cart']` 中存储商品 ID 与数量。
+3. 渲染购物车时后端执行：
+   `SELECT id, name, price, image_url FROM products WHERE id IN (?, ?, ...)` 来获取最新商品信息。
+
+管理员图表（数据流）
+- 后端 SQL 聚合分类计数与订单状态分布，使用 `json_encode()` 将数组发给前端。
+- 前端 Chart.js 接收并渲染饼图/柱状图。
+
+安全与认证
+- 使用 `$_SESSION` 管理登录态；敏感操作需校验 `users.role` 权限。
+- 对外输入需做严格的参数校验与输出编码（`htmlspecialchars`）。
+
+---
+
+4.6 系统运行结果展示与验证步骤
+
+运行环境准备
+- 在本地 WAMP 或 PHP 环境中，将项目目录放到 `www` 根目录并启动 Apache 与 MySQL。
+- 导入示例表结构与测试数据：
+```
+mysql -u root -p marketdb < sql/schema.sql
+mysql -u root -p marketdb < sql/sample_data.sql
+```
+
+快速演示（PHP 内置服务器）
+```
+php -S localhost:8000
+# 打开 http://localhost:8000/product.php?id=1
+```
+
+验证要点与操作步骤
+1. 推荐区图片显示
+   - 操作：打开任意商品详情页，查看“相关推荐”区。
+   - 期望：若 `products.image_url` 存在则显示图片，否则显示“暂无图片”占位。
+   - 实测：已修改 `product.php` 查询包含 `image_url` 并按条件展示图片。
+2. 购物车图片显示
+   - 操作：将多个商品加入购物车，打开 `cart.php`。
+   - 期望：购物车中的图片使用 `products.image_url`，并且不会每次随机变化。
+   - 实测：已修复，`cart.php` 查询包含 `image_url` 并替换掉 `picsum.photos` 占位逻辑。
+3. 订单创建（功能验证）
+   - 操作：在 `cart.php` 点击结算（模拟），检查 `orders` 与 `order_items` 表中记录。
+   - 期望：订单金额 = 各明细 `quantity * unit_price` 之和。
+4. 管理统计图表
+   - 操作：访问 `admin.php`，确认分类计数与订单状态分布图表渲染正常。
+   - 期望：Chart.js 接收到后台 `json_encode` 的聚合数据。
+
+查询与调试示例SQL
+- 推荐查询
+```
+SELECT id, name, price, image_url
+FROM products
+WHERE category_id = ? AND status = 'active' AND id <> ?
+ORDER BY created_at DESC
+LIMIT 4;
+```
+- 分类商品计数
+```
+SELECT c.id, c.name, COUNT(p.id) AS product_count
+FROM categories c
+LEFT JOIN products p ON p.category_id = c.id AND p.status='active'
+GROUP BY c.id, c.name;
+```
+- 订单状态分布
+```
+SELECT status, COUNT(*) AS cnt FROM orders GROUP BY status;
+```
+
+示例输出（用于实验报告）
+- 分类计数示例表：
+  电子: 12
+  蔬果: 8
+  零食: 20
+- 订单状态示例：
+  pending: 5
+  paid: 10
+  shipped: 7
+  completed: 30
+
+已修复问题摘要（实验记录）
+- 修复 1：`product.php` 推荐商品图片未显示（原因：查询未包含 `image_url` 且页面未按条件渲染）。修复方法：查询中增加 `image_url` 字段，并在模板中做空值判断后显示图片或占位。
+- 修复 2：`cart.php` 购物车图片使用 `picsum.photos` 生成随机图（原因：开发阶段用占位图测试，但造成每次刷新图片不同）。修复方法：查询中加入 `image_url` 并使用真实图片或本地占位。
+
+附录：引用的关键代码片段
+- 购物车查询（PHP）
+```
+$placeholders = implode(',', array_fill(0, count($itemIds), '?'));
+$sql = "SELECT id, name, price, image_url FROM products WHERE id IN ($placeholders)";
+```
+- 管理端 Chart.js 数据输出（PHP->JS）
+```
+$categoryData = json_encode($categoryCountsArray);
+// 在页面中： <script> const categoryData = <?php echo $categoryData; ?>; </script>
+```
+
+---
+
+如果你需要我把该 TXT 转为 PDF，我可以提供在 Windows 上使用 `wkhtmltopdf` 或 `pandoc` 的命令；或者我可以把文档拆成 `docs/` 下多个小节文件并生成目录索引。
