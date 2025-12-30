@@ -53,7 +53,7 @@ $sql = "SELECT p.id, p.name, p.description, p.price, p.stock, p.status, p.image_
   FROM products p
   JOIN categories c ON p.category_id = c.id
   JOIN users u ON p.seller_id = u.id
-  WHERE p.id = ?";
+  WHERE p.id = ? AND p.status = 'active'";
 $stmt = $conn->prepare($sql);
 if (!$stmt) die('查询准备失败：' . $conn->error);
 $stmt->bind_param('i', $id);

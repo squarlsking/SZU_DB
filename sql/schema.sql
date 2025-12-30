@@ -197,10 +197,39 @@ CREATE TRIGGER trg_user_freeze
 AFTER UPDATE ON users
 FOR EACH ROW
 BEGIN
+  DECLARE v_archived_count INT DEFAULT 0;
+  DECLARE v_restored_count INT DEFAULT 0;
+  
+  -- 冻结：归档商品
   IF NEW.status = 'frozen' AND OLD.status <> 'frozen' THEN
     UPDATE products SET status = 'archived' WHERE seller_id = NEW.id;
+    SET v_archived_count = ROW_COUNT();
     INSERT INTO violation_logs(user_id, order_id, product_id, type, severity, description, created_at)
-    VALUES (NEW.id, NULL, NULL, 'policy', 'medium', '用户被冻结，相关商品自动归档', NOW());
+    VALUES (
+      NEW.id,
+      NULL,
+      NULL,
+      'policy',
+      'medium',
+      CONCAT('用户被冻结，相关商品自动归档，归档商品数量: ', v_archived_count),
+      NOW()
+    );
+  END IF;
+  
+  -- 解冻：恢复商品为活跃状态
+  IF NEW.status = 'active' AND OLD.status = 'frozen' THEN
+    UPDATE products SET status = 'active' WHERE seller_id = NEW.id AND status = 'archived';
+    SET v_restored_count = ROW_COUNT();
+    INSERT INTO violation_logs(user_id, order_id, product_id, type, severity, description, created_at)
+    VALUES (
+      NEW.id,
+      NULL,
+      NULL,
+      'policy',
+      'low',
+      CONCAT('用户已解冻，相关商品自动恢复上架，恢复商品数量: ', v_restored_count),
+      NOW()
+    );
   END IF;
 END$$
 DELIMITER ;

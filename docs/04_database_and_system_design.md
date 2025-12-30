@@ -140,54 +140,7 @@ CREATE TABLE order_items (
 
 **4.4 数据库可执行对象设计（视图 / 索引 / 触发器 / 存储过程）**
 
-- 视图（示例）：
 
-```sql
--- 管理视图：每个分类的商品数量
-CREATE VIEW v_category_counts AS
-SELECT c.id AS category_id, c.name AS category_name, COUNT(p.id) AS product_count
-FROM categories c
-LEFT JOIN products p ON p.category_id = c.id AND p.status='active'
-GROUP BY c.id, c.name;
-```
-
-- 建议索引（已部分在 PDM 提到）：
-  - `products (category_id)`，`products (name(50))`，`orders (user_id)`，`order_items (order_id, product_id)`。
-
-- 触发器（示例）：
-
-```sql
--- 在订单插入后，记录审计日志（示例）
-CREATE TRIGGER tg_order_after_insert
-AFTER INSERT ON orders
-FOR EACH ROW
-BEGIN
-  INSERT INTO violation_logs (entity, message, level, created_at)
-  VALUES ('order', CONCAT('New order created: ', NEW.id), 'info', NOW());
-END;
-```
-
-- 存储过程（示例）：
-
-```sql
--- 简单示例：按分类聚合销售额 (伪实现，需结合订单/订单明细字段)
-DELIMITER $$
-CREATE PROCEDURE sp_sales_by_category()
-BEGIN
-  SELECT c.id, c.name, SUM(oi.quantity * oi.unit_price) AS sales
-  FROM categories c
-  JOIN products p ON p.category_id = c.id
-  JOIN order_items oi ON oi.product_id = p.id
-  JOIN orders o ON o.id = oi.order_id AND o.status <> 'cancelled'
-  GROUP BY c.id, c.name
-  ORDER BY sales DESC;
-END$$
-DELIMITER ;
-```
-
-- 注意事项：实验环境中应谨慎使用触发器（性能与事务边界），复杂逻辑建议在应用层处理或使用存储过程配合异步/批处理。
-
----
 
 **4.5 前后台交互与系统实现**
 

@@ -7,39 +7,18 @@ require_once __DIR__ . '/config/db.php';
 require_once __DIR__ . '/includes/navbar.php';
 $conn = get_db_connection();
 
-// 确保用户表有完整的字段结构
-$checkCol = $conn->query("SHOW COLUMNS FROM users LIKE 'account_status'");
-if ($checkCol && $checkCol->num_rows === 0) {
-    $conn->query("ALTER TABLE users ADD COLUMN account_status ENUM('active','frozen') NOT NULL DEFAULT 'active' COMMENT '账户状态' AFTER role");
-}
-if ($checkCol) $checkCol->close();
-
-// 验证表结构（调试用）
-$userCols = [];
-if ($resCols = $conn->query("SHOW COLUMNS FROM users")) {
-  while ($c = $resCols->fetch_assoc()) { $userCols[$c['Field']] = $c; }
-  $resCols->close();
-}
-
 // 创建违规记录表
 $conn->query("CREATE TABLE IF NOT EXISTS violation_logs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   user_id BIGINT UNSIGNED NOT NULL,
+  order_id BIGINT UNSIGNED NULL,
   product_id BIGINT UNSIGNED NULL,
-  reason TEXT NOT NULL,
+  type ENUM('spam','fraud','policy','quality') NOT NULL,
+  severity ENUM('low','medium','high','critical') NOT NULL DEFAULT 'low',
+  description TEXT NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_vl_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='违规记录';");
-
-// 兼容旧表：补齐 reason 字段
-$vlCols = [];
-if ($resVl = $conn->query("SHOW COLUMNS FROM violation_logs")) {
-  while ($c = $resVl->fetch_assoc()) { $vlCols[$c['Field']] = true; }
-  $resVl->close();
-}
-if (!isset($vlCols['reason'])) {
-  $conn->query("ALTER TABLE violation_logs ADD COLUMN reason TEXT NOT NULL AFTER product_id");
-}
 
 // 先处理创建卖家（不重定向）
 $err = '';
@@ -67,18 +46,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'creat
             if ($exists) {
                 $err = '该用户名已存在';
             } else {
-                // 尝试用 account_status 字段创建（新表结构）
+                // 创建卖家用户（使用标准 status 字段）
                 $role = 'seller';
                 $status = 'active';
-                $accountStatus = 'active';
                 $hash = password_hash($password, PASSWORD_DEFAULT);
                 
-                $stmt2 = $conn->prepare('INSERT INTO users (username, password_hash, email, role, status, account_status, created_at) VALUES (?,?,?,?,?,?,NOW())');
+                $stmt2 = $conn->prepare('INSERT INTO users (username, password_hash, email, role, status, created_at) VALUES (?,?,?,?,?,NOW())');
                 
-                if (!$stmt2) {
-                  // 如果 account_status 不存在或有其他问题，降级为不含该字段的 INSERT
-                  $stmt2 = $conn->prepare('INSERT INTO users (username, password_hash, email, role, status, created_at) VALUES (?,?,?,?,?,NOW())');
-                  if ($stmt2) {
+                if ($stmt2) {
                     $stmt2->bind_param('sssss', $username, $hash, $email, $role, $status);
                     if ($stmt2->execute()) {
                       $ok = '卖家账号创建成功';
@@ -86,17 +61,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'creat
                       $err = '创建失败：' . $stmt2->error;
                     }
                     $stmt2->close();
-                  } else {
-                    $err = '数据库错误（INSERT 降级失败）：' . $conn->error;
-                  }
                 } else {
-                  $stmt2->bind_param('ssssss', $username, $hash, $email, $role, $status, $accountStatus);
-                  if ($stmt2->execute()) {
-                    $ok = '卖家账号创建成功';
-                  } else {
-                    $err = '创建失败：' . $stmt2->error;
-                  }
-                  $stmt2->close();
+                    $err = '数据库错误：' . $conn->error;
                 }
             }
         }
@@ -111,9 +77,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'creat
     $userId = (int)($_POST['user_id'] ?? 0);
     $reason = trim($_POST['reason'] ?? '');
     if ($userId > 0) {
-      $conn->query("UPDATE users SET account_status='frozen' WHERE id={$userId}");
+      $conn->query("UPDATE users SET status='frozen' WHERE id={$userId}");
       if (!empty($reason)) {
-        $stmt = $conn->prepare("INSERT INTO violation_logs (user_id, reason) VALUES (?,?)");
+        $stmt = $conn->prepare("INSERT INTO violation_logs (user_id, order_id, product_id, type, severity, description, created_at) VALUES (?, NULL, NULL, 'policy', 'medium', ?, NOW())");
         if ($stmt) {
           $stmt->bind_param('is', $userId, $reason);
           $stmt->execute();
@@ -122,14 +88,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'creat
           // prepare 失败时直接执行一次安全转义的 SQL，避免中断
           $uid = (int)$userId;
           $escReason = $conn->real_escape_string($reason);
-          $conn->query("INSERT INTO violation_logs (user_id, reason) VALUES ({$uid}, '{$escReason}')");
+          $conn->query("INSERT INTO violation_logs (user_id, order_id, product_id, type, severity, description, created_at) VALUES ({$uid}, NULL, NULL, 'policy', 'medium', '{$escReason}', NOW())");
         }
       }
     }
   } elseif ($action === 'unfreeze_user') {
     $userId = (int)($_POST['user_id'] ?? 0);
     if ($userId > 0) {
-      $conn->query("UPDATE users SET account_status='active' WHERE id={$userId}");
+      $conn->query("UPDATE users SET status='active' WHERE id={$userId}");
     }
   } elseif ($action === 'delete_seller') {
     $sellerId = (int)($_POST['user_id'] ?? 0);
@@ -411,8 +377,8 @@ $chartDataJson = json_encode([
         <div class="card-header bg-primary text-white">
           <h5 class="mb-0">📦 商品类别分布</h5>
         </div>
-        <div class="card-body p-3">
-          <canvas id="categoryChart" style="max-height: 300px;"></canvas>
+        <div class="card-body p-3" style="height: 350px;">
+          <canvas id="categoryChart"></canvas></canvas>
         </div>
       </div>
     </div>
@@ -421,8 +387,8 @@ $chartDataJson = json_encode([
         <div class="card-header bg-success text-white">
           <h5 class="mb-0">📋 订单状态分布</h5>
         </div>
-        <div class="card-body p-3">
-          <canvas id="orderStatusChart" style="max-height: 300px;"></canvas>
+        <div class="card-body p-3" style="height: 350px;">
+          <canvas id="orderStatusChart"></canvas></canvas>
         </div>
       </div>
     </div>
@@ -494,7 +460,7 @@ $chartDataJson = json_encode([
             </thead>
             <tbody>
               <?php
-                $sqlUsers = "SELECT u.id, u.username, u.role, u.account_status, 
+                $sqlUsers = "SELECT u.id, u.username, u.role, u.status, 
                              (SELECT COUNT(*) FROM violation_logs WHERE user_id = u.id) AS violations
                              FROM users u WHERE u.role IN ('buyer','seller') ORDER BY u.id DESC";
                 $users = $conn->query($sqlUsers)->fetch_all(MYSQLI_ASSOC);
@@ -505,13 +471,13 @@ $chartDataJson = json_encode([
                   <td><?php echo htmlspecialchars($user['username']); ?></td>
                   <td><?php echo htmlspecialchars($user['role']); ?></td>
                   <td>
-                    <span class="badge <?php echo $user['account_status'] === 'frozen' ? 'bg-danger' : 'bg-success'; ?>">
-                      <?php echo $user['account_status'] === 'frozen' ? '已冻结' : '正常'; ?>
+                    <span class="badge <?php echo $user['status'] === 'frozen' ? 'bg-danger' : 'bg-success'; ?>">
+                      <?php echo $user['status'] === 'frozen' ? '已冻结' : '正常'; ?>
                     </span>
                   </td>
                   <td><?php echo (int)$user['violations']; ?></td>
                   <td>
-                    <?php if ($user['account_status'] === 'active'): ?>
+                    <?php if ($user['status'] === 'active'): ?>
                       <button class="btn btn-sm btn-warning" data-bs-toggle="modal" data-bs-target="#freezeModal<?php echo $user['id']; ?>">冻结</button>
                       <div class="modal fade" id="freezeModal<?php echo $user['id']; ?>" tabindex="-1">
                         <div class="modal-dialog">
@@ -662,14 +628,23 @@ $chartDataJson = json_encode([
     '#F7DC6F', '#BB8FCE', '#85C1E2', '#F8B88B', '#79D8C9'
   ];
 
+  // 图表实例缓存
+  let categoryChartInstance = null;
+  let orderStatusChartInstance = null;
+
   // 【图表1】类别饼图
   if (chartData.categories && chartData.categories.length > 0) {
     const categoryCtx = document.getElementById('categoryChart');
     if (categoryCtx) {
+      // 销毁旧图表
+      if (categoryChartInstance) {
+        categoryChartInstance.destroy();
+      }
+      
       const labels = chartData.categories.map(d => d.name);
       const data = chartData.categories.map(d => d.count);
       
-      new Chart(categoryCtx, {
+      categoryChartInstance = new Chart(categoryCtx, {
         type: 'doughnut',
         data: {
           labels: labels,
@@ -682,7 +657,7 @@ $chartDataJson = json_encode([
         },
         options: {
           responsive: true,
-          maintainAspectRatio: true,
+          maintainAspectRatio: false,
           plugins: {
             legend: {
               position: 'bottom',
@@ -702,6 +677,11 @@ $chartDataJson = json_encode([
   if (chartData.orderStatus && chartData.orderStatus.length > 0) {
     const statusCtx = document.getElementById('orderStatusChart');
     if (statusCtx) {
+      // 销毁旧图表
+      if (orderStatusChartInstance) {
+        orderStatusChartInstance.destroy();
+      }
+      
       const labels = chartData.orderStatus.map(d => d.status);
       const data = chartData.orderStatus.map(d => d.count);
       
@@ -729,7 +709,7 @@ $chartDataJson = json_encode([
       
       const barColors = labels.map(label => statusColorMap[label] || colors.secondary);
       
-      new Chart(statusCtx, {
+      orderStatusChartInstance = new Chart(statusCtx, {
         type: 'bar',
         data: {
           labels: displayLabels,
@@ -745,7 +725,7 @@ $chartDataJson = json_encode([
         options: {
           indexAxis: 'x',
           responsive: true,
-          maintainAspectRatio: true,
+          maintainAspectRatio: false,
           plugins: {
             legend: {
               display: false

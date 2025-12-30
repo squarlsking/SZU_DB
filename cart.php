@@ -69,7 +69,7 @@ $total = 0.0;
 if (!empty($itemIds)) {
     $placeholders = implode(',', array_fill(0, count($itemIds), '?'));
     $types = str_repeat('i', count($itemIds));
-    $sql = "SELECT id, name, price, image_url FROM products WHERE id IN ($placeholders)";
+    $sql = "SELECT id, name, price, image_url FROM products WHERE id IN ($placeholders) AND status = 'active'";
     $stmt = $conn->prepare($sql);
     // 动态绑定
     $bind = [$stmt, $types];

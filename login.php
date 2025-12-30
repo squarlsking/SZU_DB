@@ -43,10 +43,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!$user) {
       $error = '用户不存在';
     } else {
-      // 检查账户状态（可选字段）
-      $stmtStatus = $conn->query("SELECT account_status FROM users WHERE id={$user['id']}");
-      $statusRow = $stmtStatus ? $stmtStatus->fetch_assoc() : null;
-      if ($statusRow && isset($statusRow['account_status']) && $statusRow['account_status'] === 'frozen') {
+      // 检查账户状态
+      if ($user['status'] === 'frozen') {
         $error = '账号已被冻结，请联系管理员';
       } else {
         $hash = $user['password_hash'];
